@@ -7,6 +7,8 @@ from typing import Any
 from pydantic import SecretStr
 from urlextract import URLExtract
 
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+
 
 def run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
     try:
@@ -40,7 +42,13 @@ class SecretCookie:
     def __str__(self) -> str:
         if self._cookie is None:
             return ""
-        return "; ".join([f"{k}={v}" for k, v in self._cookie.items()])
+        return "; ".join([f"{k}={self._mask(v.get_secret_value())}" for k, v in self._cookie.items()])
+
+    @staticmethod
+    def _mask(value: str) -> str:
+        """保留前后各最多 4 位, 且总共不超过一半"""
+        keep = min(4, len(value) // 4)
+        return f"{value[:keep]}***{value[-keep:]}" if keep else "***"
 
     def get_value(self) -> dict[str, str] | None:
         if self._cookie is None:
@@ -49,8 +57,10 @@ class SecretCookie:
 
     @staticmethod
     def normalize_cookie(v: str | dict[str, Any] | None) -> dict[str, SecretStr] | None:
-        if v is None or isinstance(v, dict):
+        if v is None:
             return v
+        if isinstance(v, dict):
+            return {str(k).strip(): SecretStr("" if v is None else str(v).strip()) for k, v in v.items()}
         if isinstance(v, str):
             s = v.strip()
             if not s:

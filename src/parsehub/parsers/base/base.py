@@ -2,16 +2,41 @@ import importlib
 import pkgutil
 import re
 from abc import ABC, abstractmethod
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
 from ... import parsers
-from ...config.config import GlobalConfig
-from ...types import AnyParseResult, ParseError
+from ...errors import ParseHubError
+from ...types import (
+    AnyParseResult,
+    ContentUnavailableError,
+    ContentUnavailableFallbackError,
+    FallbackAttempt,
+    FallbackError,
+    ParseError,
+)
 from ...types.platform import Platform
-from ...utils.helpers import SecretCookie, match_url
+from ...utils.fallback import FallbackStage, run_fallback
+from ...utils.helpers import UA, SecretCookie, match_url
+
+T = TypeVar("T")
+
+
+def _attach_cookie(e: Exception, cookie: SecretCookie) -> Exception:
+    if isinstance(e, (ContentUnavailableError, FallbackError)):
+        return e
+    if not isinstance(e, ParseHubError):
+        return ParseError(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__, cookie=cookie)
+    if e.cookie is None:
+        e.cookie = cookie
+    return e
+
+
+def is_content_unavailable(e: Exception) -> bool:
+    return isinstance(e, ContentUnavailableError)
 
 
 class BaseParser(ABC):
@@ -30,12 +55,11 @@ class BaseParser(ABC):
     """解析完成后需要清理的参数, 在解析完成前会保留这些参数, 优先级高于 __reserved_parameters__"""
     __redirect_keywords__: list[str] = []
     """如果链接包含其中之一, 则遵循重定向规则"""
-    __redirect_user_agent__: str = GlobalConfig.ua
-    """重定向请求使用的 User-Agent"""
 
     def __init__(self, *, proxy: str | None = None, cookie: SecretCookie = SecretCookie()):
         self.proxy = proxy
         self.cookie = cookie
+        self._fallback_attempts: list[FallbackAttempt] = []
 
     def __init_subclass__(cls, /, register: bool = True, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -66,11 +90,39 @@ class BaseParser(ABC):
         :param url: 分享文案 / 分享链接
         :return: 解析结果
         """
+        self._fallback_attempts = []
         raw_url = await self.get_raw_url(url, clean_all=False)
-        result = await self._do_parse(raw_url)
+        try:
+            result = await self._do_parse(raw_url)
+        except Exception as e:
+            err = _attach_cookie(e, self.cookie)
+            if err is e:
+                raise
+            raise err from e
+        result.fallback_errors = list(self._fallback_attempts)
         result.platform = self.__platform__
         raw_url_clean = self._clean_params(raw_url, self.__after_clean_parameters__)
         result.raw_url = raw_url_clean
+        return result
+
+    async def _fallback(
+        self,
+        *stages: FallbackStage[T],
+        stop: Callable[[Exception], bool] = is_content_unavailable,
+    ) -> T:
+        def exhausted(attempts: list[FallbackAttempt]) -> FallbackError:
+            if isinstance(attempts[-1].error, ContentUnavailableError):
+                return ContentUnavailableFallbackError(attempts)
+            return FallbackError(attempts)
+
+        result, attempts = await run_fallback(
+            stages,
+            stop=stop,
+            wrap=lambda e, stage: _attach_cookie(e, self.cookie if stage.cookie else SecretCookie()),
+            exhausted=exhausted,
+            label=f"{self.__platform__} 解析",
+        )
+        self._fallback_attempts.extend(attempts)
         return result
 
     @abstractmethod
@@ -80,11 +132,12 @@ class BaseParser(ABC):
         """
         raise NotImplementedError
 
-    async def get_raw_url(self, url: str, clean_all: bool = False) -> str:
+    async def get_raw_url(self, url: str, *, clean_all: bool = False, headers: dict | None = None) -> str:
         """
         清除链接中的参数
         :param url: 链接
         :param clean_all: 是否清除全部可清除的参数 (包括解析后才需清除的参数)
+        :param headers: 请求头, 默认为 {"User-Agent": UA}, 不需要请求头需传入空字典
 
         Example:
             以小红书为例，其解析器配置如下::
@@ -112,13 +165,14 @@ class BaseParser(ABC):
         url = matched_url or url
         if not url.startswith("http"):
             url = f"https://{url}"
+
         if any(x in url for x in self.__redirect_keywords__):
             async with httpx.AsyncClient(proxy=self.proxy, timeout=30) as client:
                 try:
                     r = await client.get(
                         url,
                         follow_redirects=True,
-                        headers={"User-Agent": self.__redirect_user_agent__},
+                        headers={"User-Agent": UA} if headers is None else headers,
                     )
                 except (httpx.ReadTimeout, httpx.ConnectTimeout) as e:
                     raise ParseError("获取原始链接超时") from e

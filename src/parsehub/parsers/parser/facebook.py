@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 from ...provider_api.facebook import FacebookAPI, FacebookException
 from ...types import AnyParseResult, ImageParseResult, ImageRef, ParseError
 from ...types.platform import Platform
+from ...utils.helpers import SecretCookie
 from ..base.ytdlp import YtParser
 
 
@@ -11,10 +12,11 @@ class FacebookParse(YtParser):
     __platform__ = Platform.FACEBOOK
     __supported_type__ = ["视频", "图文"]
     __match__ = r"^(http(s)?://)?.+facebook.com/.*"
+    __reserved_parameters__ = ["v"]
 
-    def __init__(self, *, proxy: str | None = None, cookie: str | dict | None = None) -> None:
+    def __init__(self, *, proxy: str | None = None, cookie: SecretCookie = SecretCookie()) -> None:
         super().__init__(proxy=proxy, cookie=cookie)
-        self.fb_api = FacebookAPI(proxy=self.proxy, cookies=self.cookie)
+        self.fb_api = FacebookAPI(proxy=self.proxy, cookies=self.cookie.get_value())
 
     @staticmethod
     def is_video_url(url: str) -> bool:

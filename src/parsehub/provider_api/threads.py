@@ -1,50 +1,202 @@
 from __future__ import annotations
 
 import json
-import random
 import re
-import string
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 import httpx
 
-from ..config.config import GlobalConfig
+from ..utils.helpers import UA
+
+
+class ThreadsAPIError(Exception):
+    """Threads API 相关错误"""
 
 
 class ThreadsAPI:
-    def __init__(self, proxy: str | None = None):
+    GRAPHQL_URL = "https://www.threads.com/graphql/query"
+    THREADS_URL = "https://www.threads.com/"
+    # BarcelonaPostPageDirectQuery, 通过帖子 ID 获取帖子内容
+    POST_DOC_ID = "27419285281047858"
+    X_IG_APP_ID = "238260118697367"
+    # shortcode <-> pk 使用与 Instagram 相同的 base64 字母表
+    SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+    # Threads 与 Instagram 共用 Meta 的登录后端, 因此使用同一套 Cookie 键
+    DEFAULT_COOKIES = {
+        "sessionid": "",
+        "ds_user_id": "",
+        "csrftoken": "",
+        "mid": "",
+        "ig_did": "",
+    }
+
+    # GraphQL 查询强制要求的 relay provider 变量: 必须全部传入 (值统一给 False 即可),
+    # 缺失或只传部分都会导致查询返回 execution error.
+    # 与 Instagram 的 doc_id 一样, 该列表会随 Threads 前端更新而变化, 需要时同步维护.
+    RELAY_PROVIDERS = (
+        "BarcelonaHasPermalinkIndentation",
+        "BarcelonaIsLoggedIn",
+        "BarcelonaHasPostAuthorNotifControls",
+        "BarcelonaShouldShowFediverseM1Features",
+        "BarcelonaHasPermalinkPodcastCard",
+        "BarcelonaHasDearAlgoConsumption",
+        "BarcelonaHasEventBadge",
+        "BarcelonaGenAIRepliesEnabled",
+        "BarcelonaIsSearchDiscoveryEnabled",
+        "BarcelonaHasCommunities",
+        "BarcelonaHasGameScoreShare",
+        "BarcelonaHasPublicViewCountCard",
+        "BarcelonaHasCommunityEntityCard",
+        "BarcelonaHasScorecardCommunity",
+        "BarcelonaHasSportTeamAllegianceCard",
+        "BarcelonaHasMusic",
+        "BarcelonaHasNewspaperLinkStyle",
+        "BarcelonaHasMessaging",
+        "BarcelonaHasPodcastTextFragments",
+        "BarcelonaShouldFulfillLightboxQuery",
+        "BarcelonaHasViewerReplied",
+        "BarcelonaHasPrivateRepliesDeprecation",
+        "BarcelonaHasGhostPostEmojiActivation",
+        "BarcelonaOptionalCookiesEnabled",
+        "BarcelonaHasDearAlgoWebProduction",
+        "BarcelonaHasWebFavicons",
+        "BarcelonaIsCrawler",
+        "BarcelonaHasCommunityTopContributors",
+        "BarcelonaCanSeeSponsoredContent",
+        "BarcelonaShouldShowFediverseM075Features",
+        "BarcelonaIsInternalUser",
+    )
+
+    def __init__(
+        self,
+        proxy: str | None = None,
+        cookie: dict[str, str] | None = None,
+        timeout: float = 30,
+    ):
         self.proxy = proxy
+        self.cookie = cookie or {}
+        self.timeout = timeout
 
     async def parse(self, url: str) -> ThreadsPost:
-        lsd = self.random_lsd()
+        code = self.get_post_id_by_url(url)
+        payload = await self._post_graphql(
+            doc_id=self.POST_DOC_ID,
+            variables=self._build_variables(code),
+        )
+        post, quote = self._extract_post(payload, code)
+        if post is None:
+            raise ThreadsAPIError("Fetching Post metadata failed.")
+        return ThreadsPost.from_graphql(post, quote)
+
+    def _build_variables(self, code: str) -> dict[str, Any]:
+        variables: dict[str, Any] = {"postID": str(self.shortcode_to_pk(code))}
+        for name in self.RELAY_PROVIDERS:
+            variables[f"__relay_internal__pv__{name}relayprovider"] = False
+        return variables
+
+    async def _post_graphql(self, *, doc_id: str, variables: dict[str, Any]) -> dict[str, Any]:
+        async with self._new_client() as client:
+            await self._ensure_csrf_token(client)
+            data = {
+                "variables": json.dumps(variables, separators=(",", ":")),
+                "doc_id": doc_id,
+                "server_timestamps": "true",
+            }
+            try:
+                response = await client.post(self.GRAPHQL_URL, data=data, follow_redirects=False)
+            except httpx.HTTPError as exc:
+                raise ThreadsAPIError(f"请求 Threads GraphQL 失败: {exc}") from exc
+
+        if response.status_code != 200:
+            raise ThreadsAPIError(f"Threads GraphQL 返回 HTTP {response.status_code}: {response.text[:500]}")
+
+        try:
+            payload: dict[str, Any] = response.json()
+        except ValueError as exc:
+            # 未登录时会返回 HTML 登录页
+            raise ThreadsAPIError("Threads GraphQL 返回非 JSON 响应(可能需要登录)") from exc
+
+        if payload.get("errors"):
+            raise ThreadsAPIError(f"Threads GraphQL 返回错误: {payload['errors']}")
+        return payload
+
+    @staticmethod
+    def _extract_post(payload: dict[str, Any], code: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """返回 (目标帖子, 引用帖子); 回复帖的上一条 thread_item 即被回复的主帖, 否则取 share_info 中的引用帖"""
+        data = ((payload.get("data") or {}).get("data")) or {}
+        edges = data.get("edges") or []
+        fallback: dict[str, Any] | None = None
+        target: dict[str, Any] | None = None
+        quote: dict[str, Any] | None = None
+        for edge in edges:
+            previous: dict[str, Any] | None = None
+            for item in (edge.get("node") or {}).get("thread_items") or []:
+                post = item.get("post")
+                if not isinstance(post, dict):
+                    continue
+                if fallback is None:
+                    fallback = post
+                if post.get("code") == code:
+                    target, quote = post, previous
+                    break
+                previous = post
+            if target is not None:
+                break
+        # 找不到精确匹配时退回第一条 (通常即目标帖子本身)
+        target = target or fallback
+        if target is not None and quote is None:
+            share_info = (target.get("text_post_app_info") or {}).get("share_info") or {}
+            quote = share_info.get("quoted_attachment_post") or share_info.get("quoted_post")
+        return target, quote
+
+    def _new_client(self) -> httpx.AsyncClient:
+        cookies = self.DEFAULT_COOKIES | self.cookie
         headers = {
-            "content-type": "application/x-www-form-urlencoded",
-            "sec-fetch-site": "same-origin",
-            "user-agent": GlobalConfig.ua,
-            "x-fb-lsd": lsd,
+            "Accept": "*/*",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": self.THREADS_URL,
+            "User-Agent": UA,
+            "X-IG-App-ID": self.X_IG_APP_ID,
         }
+        return httpx.AsyncClient(
+            cookies=cookies,
+            headers=headers,
+            proxy=self.proxy,
+            timeout=self.timeout,
+        )
 
-        target_id = self.get_post_id_by_url(url)
-        data = {
-            "route_url": f"/{self.get_username_by_url(url)}/post/{target_id}",
-            "routing_namespace": "barcelona_web",
-            "__user": "0",
-            "__a": "1",
-            "__req": "m",
-            "__comet_req": "29",
-            "lsd": lsd,
-        }
+    async def _ensure_csrf_token(self, client: httpx.AsyncClient) -> None:
+        csrf_token = self._get_cookie_value(client, "csrftoken")
+        if not csrf_token:
+            try:
+                await client.get(self.THREADS_URL, follow_redirects=True)
+            except httpx.HTTPError as exc:
+                raise ThreadsAPIError(f"获取 Threads csrftoken 失败: {exc}") from exc
+            csrf_token = self._get_cookie_value(client, "csrftoken")
+        if csrf_token:
+            client.headers["x-csrftoken"] = csrf_token
 
-        async with httpx.AsyncClient(proxy=self.proxy, timeout=30) as client:
-            response = await client.post("https://www.threads.com/ajax/route-definition", headers=headers, data=data)
-            response.raise_for_status()
-            jsonp = [json.loads(j.strip()) for j in response.text.strip().split("for (;;);") if j]
-            return ThreadsPost.parse(jsonp, target_id)
+    @staticmethod
+    def _get_cookie_value(client: httpx.AsyncClient, name: str) -> str:
+        values = [cookie.value for cookie in client.cookies.jar if cookie.name == name and cookie.value]
+        return values[-1] if values else ""
+
+    @classmethod
+    def shortcode_to_pk(cls, code: str) -> int:
+        pk = 0
+        for ch in code:
+            try:
+                pk = pk * 64 + cls.SHORTCODE_ALPHABET.index(ch)
+            except ValueError as exc:
+                raise ValueError(f"无效的 Threads 帖子 ID: {code}") from exc
+        return pk
 
     @staticmethod
     def get_username_by_url(url: str) -> str:
-        u = re.search(r"/(?:@)?([\w.]+)/(?:post|video)/", url)
+        u = re.search(r"/(@[\w.]+)/post/", url)
         if not u:
             raise ValueError("从 URL 中获取用户名失败")
         return u[1]
@@ -55,10 +207,6 @@ class ThreadsAPI:
         if not p:
             raise ValueError("从 URL 中获取帖子 ID 失败")
         return p[1]
-
-    @staticmethod
-    def random_lsd() -> str:
-        return "".join(random.sample(string.ascii_letters + string.digits, 11))
 
 
 class ThreadsMediaType(Enum):
@@ -81,162 +229,91 @@ class ThreadsPost:
     media: ThreadsMedia | list[ThreadsMedia] | None = None
 
     @classmethod
-    def parse(cls, jsonp: list[dict], target_id: str) -> ThreadsPost:
-        content = ""
-        media: ThreadsMedia | list[ThreadsMedia] | None = []
+    def from_graphql(cls, post: dict[str, Any], quote: dict[str, Any] | None = None) -> ThreadsPost:
+        content = cls._caption(post)
+        if quote:
+            quote_author = (quote.get("user") or {}).get("username") or "user"
+            quote_text = cls._caption(quote)
+            if cls._fetch_media(quote):
+                quote_text = f"[圖片] {quote_text}" if quote_text else "[圖片]"
+            if quote_text:
+                if len(quote_text) > 600:
+                    quote_text = quote_text[:600] + "......"
+                content = f"<blockquote expandable>@{quote_author}:\n{quote_text}</blockquote>\n\n{content}"
+        return cls(content=content, media=cls._fetch_media(post))
 
-        target_post, quote_post = cls._extract_target_and_quote(jsonp, target_id)
-        if target_post:
-            content = (target_post.get("caption") or {}).get("text", "")
-            media = cls._fetch_media(target_post)
-
-            if quote_post:
-                quote_author = quote_post.get("user", {}).get("username", "user")
-                quote_text = (quote_post.get("caption") or {}).get("text", "")
-                if cls._fetch_media(quote_post):
-                    quote_text = f"[圖片] {quote_text}" if quote_text else "[圖片]"
-                if quote_text:
-                    if len(quote_text) > 600:
-                        quote_text = quote_text[:600] + "......"
-                    content = f"<blockquote expandable>@{quote_author}:\n{quote_text}</blockquote>\n\n{content}"
-        else:
-            for j in jsonp:
-                match j.get("__type"):
-                    case "first_response":
-                        content = cls._fetch_content(j)
-                    case "preloader":
-                        if "BarcelonaLightboxDialogRootQueryRelayPreloader" in (j.get("id") or ""):
-                            media = cls._fetch_media(j)
-                    case "last_response":
-                        ...
-
-        return cls(content=content, media=media)
+    @staticmethod
+    def _caption(post: dict[str, Any]) -> str:
+        caption = post.get("caption")
+        content = caption.get("text") if isinstance(caption, dict) else caption
+        return str(content or "")
 
     @classmethod
-    def _extract_target_and_quote(cls, jsonp: list[dict], target_id: str) -> tuple[dict | None, dict | None]:
-        target_post = None
-        quote_post = None
-
-        def find_thread_items(data: dict | list) -> list[list[dict]]:
-            results: list[list[dict]] = []
-            if isinstance(data, dict):
-                if "thread_items" in data and isinstance(data["thread_items"], list):
-                    results.append(data["thread_items"])
-                for value in data.values():
-                    results.extend(find_thread_items(value))
-            elif isinstance(data, list):
-                for item in data:
-                    results.extend(find_thread_items(item))
-            return results
-
-        for items in find_thread_items(jsonp):
-            for index, item in enumerate(items):
-                post = item.get("post", {})
-                if post.get("code") == target_id:
-                    target_post = post
-                    if index > 0:
-                        quote_post = items[index - 1].get("post", {})
-                    break
-            if target_post:
-                break
-
-        if not target_post:
-            for entry in jsonp:
-                if "BarcelonaPostPageTargetQueryRelayPreloader" not in (entry.get("id") or ""):
-                    continue
-                result = (entry.get("result") or {}).get("result") or {}
-                post = (result.get("data") or {}).get("media")
-                if isinstance(post, dict) and post.get("code") == target_id:
-                    target_post = post
-                    break
-
-        if target_post and not quote_post:
-            app_info = target_post.get("text_post_app_info") or {}
-            share_info = app_info.get("share_info") or {}
-            quote_post = share_info.get("quoted_attachment_post") or share_info.get("quoted_post")
-
-        return target_post, quote_post
-
-    @staticmethod
-    def _fetch_content(data: dict) -> str:
-        payload = data.get("payload", {})
-        result = payload.get("result", {})
-        # 尝试从 redirect_result 获取（用户更改名称后的情况）
-        meta = result.get("redirect_result", {}).get("exports", {}).get("meta")
-        # 如果没有 redirect_result，则从正常路径获取
-        if not meta:
-            meta = result.get("exports", {}).get("meta")
-        if not meta:
-            return ""
-        return str(meta["title"])
-
-    @staticmethod
-    def _fetch_media(data: dict) -> ThreadsMedia | list[ThreadsMedia]:
-        if "result" in data:
-            data = data.get("result", {}).get("result", {}).get("data", {}).get("data")
-        if not data:
-            return []
-
-        def fn(d: dict) -> ThreadsMedia | list[ThreadsMedia]:
-            media: ThreadsMedia | list[ThreadsMedia]
-            match d.get("media_type"):
-                case 1:  # 单张图片
-                    image = d["image_versions2"]["candidates"][0]
-                    media = ThreadsMedia(
-                        type=ThreadsMediaType.IMAGE,
-                        url=image["url"],
-                        thumb_url=image["url"],
-                        width=image["width"],
-                        height=image["height"],
-                    )
-                case 2:  # 单个视频
-                    thumb = d["image_versions2"]["candidates"][0]["url"]
-                    video = d["video_versions"][0]["url"]
-                    media = ThreadsMedia(
-                        type=ThreadsMediaType.VIDEO,
-                        url=video,
-                        thumb_url=thumb,
-                        width=d["original_width"],
-                        height=d["original_height"],
-                    )
-                case 8:  # 多图/视频
-                    carousel_media = d["carousel_media"]
-                    media = []
-                    for m in carousel_media:
-                        if m["video_versions"]:
-                            thumb = m["image_versions2"]["candidates"][0]["url"]
-                            video = m["video_versions"][0]["url"]
-                            media.append(
-                                ThreadsMedia(
-                                    type=ThreadsMediaType.VIDEO,
-                                    url=video,
-                                    thumb_url=thumb,
-                                    width=m["original_width"],
-                                    height=m["original_height"],
-                                )
+    def _fetch_media(cls, d: dict[str, Any]) -> ThreadsMedia | list[ThreadsMedia]:
+        media: ThreadsMedia | list[ThreadsMedia]
+        match d.get("media_type"):
+            case 1:  # 单张图片
+                image = d["image_versions2"]["candidates"][0]
+                media = ThreadsMedia(
+                    type=ThreadsMediaType.IMAGE,
+                    url=image["url"],
+                    thumb_url=image["url"],
+                    width=image.get("width", 0),
+                    height=image.get("height", 0),
+                )
+            case 2:  # 单个视频
+                thumb = d["image_versions2"]["candidates"][0]["url"]
+                video = d["video_versions"][0]["url"]
+                media = ThreadsMedia(
+                    type=ThreadsMediaType.VIDEO,
+                    url=video,
+                    thumb_url=thumb,
+                    width=d.get("original_width", 0),
+                    height=d.get("original_height", 0),
+                )
+            case 8:  # 多图/视频
+                media = []
+                for m in d.get("carousel_media") or []:
+                    if m.get("video_versions"):
+                        thumb = m["image_versions2"]["candidates"][0]["url"]
+                        media.append(
+                            ThreadsMedia(
+                                type=ThreadsMediaType.VIDEO,
+                                url=m["video_versions"][0]["url"],
+                                thumb_url=thumb,
+                                width=m.get("original_width", 0),
+                                height=m.get("original_height", 0),
                             )
-                        else:
-                            image = m["image_versions2"]["candidates"][0]["url"]
-                            media.append(
-                                ThreadsMedia(
-                                    type=ThreadsMediaType.IMAGE,
-                                    url=image,
-                                    thumb_url=image,
-                                    width=m["original_width"],
-                                    height=m["original_height"],
-                                )
+                        )
+                    else:
+                        image = m["image_versions2"]["candidates"][0]
+                        media.append(
+                            ThreadsMedia(
+                                type=ThreadsMediaType.IMAGE,
+                                url=image["url"],
+                                thumb_url=image["url"],
+                                width=m.get("original_width", 0),
+                                height=m.get("original_height", 0),
                             )
-                case 19:  # 纯文本/外部链接
-                    app_info = d.get("text_post_app_info") or {}
-                    share_info = app_info.get("share_info") or {}
-                    attachment = (
-                        app_info.get("linked_inline_media")
-                        or share_info.get("quoted_attachment_post")
-                        or share_info.get("quoted_post")
-                    )
-                    media = fn(attachment) if attachment else []
-                case _:
-                    media = []
-            return media
+                        )
+            case 19:  # 纯文本/外部链接, 无内嵌媒体时使用引用帖子的媒体
+                app_info = d.get("text_post_app_info") or {}
+                share_info = app_info.get("share_info") or {}
+                attachment = (
+                    app_info.get("linked_inline_media")
+                    or share_info.get("quoted_attachment_post")
+                    or share_info.get("quoted_post")
+                )
+                media = cls._fetch_media(attachment) if attachment else []
+            case _:
+                media = []
+        return media
 
-        return fn(data)
+
+__all__ = [
+    "ThreadsAPI",
+    "ThreadsAPIError",
+    "ThreadsMedia",
+    "ThreadsMediaType",
+    "ThreadsPost",
+]

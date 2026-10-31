@@ -1,3 +1,4 @@
+from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from ...provider_api.twitter import (
@@ -12,7 +13,6 @@ from ...types import (
     AnyMediaRef,
     ImageRef,
     MultimediaParseResult,
-    ParseError,
     Platform,
     RichTextParseResult,
     VideoRef,
@@ -29,27 +29,12 @@ class TwitterParser(BaseParser):
         tweet = await self._parse(raw_url)
         return await self.media_parse(tweet)
 
-    async def get_raw_url(self, url: str, clean_all: bool = False) -> str:
-        url = await super().get_raw_url(url, clean_all=clean_all)
+    async def get_raw_url(self, url: str, **kwargs: Any) -> str:
+        url = await super().get_raw_url(url, **kwargs)
         return str(urlunparse(urlparse(url)._replace(netloc="x.com")))
 
     async def _parse(self, url: str) -> TwitterTweet:
-        x = Twitter(self.proxy, cookie=None)
-        try:
-            tweet = await x.fetch_tweet(url)
-        except Exception as e:
-            if any(s in str(e) for s in ("error -2",)):
-                if cookie := self.cookie.get_value():
-                    x2 = Twitter(self.proxy, cookie=cookie)
-                    try:
-                        tweet = await x2.fetch_tweet(url)
-                    except Exception as e2:
-                        raise ParseError(f"Twitter 账号可能已被封禁\n\n使用的Cookie: {self.cookie}") from e2
-                else:
-                    raise ParseError(str(e)) from e
-            else:
-                raise ParseError(str(e)) from e
-        return tweet
+        return await Twitter(self.proxy, cookie=self.cookie.get_value()).fetch_tweet(url)
 
     @staticmethod
     async def media_parse(tweet: TwitterTweet) -> MultimediaParseResult | RichTextParseResult:

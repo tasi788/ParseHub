@@ -1,6 +1,5 @@
-import json
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 from parsehub import ParseHub
 from parsehub.types import ImageRef, VideoRef
@@ -13,9 +12,7 @@ def image_post(code="target"):
         "media_type": 1,
         "original_width": 1080,
         "original_height": 1350,
-        "image_versions2": {
-            "candidates": [{"url": f"https://cdn.example/{code}.jpg", "width": 1080, "height": 1350}]
-        },
+        "image_versions2": {"candidates": [{"url": f"https://cdn.example/{code}.jpg", "width": 1080, "height": 1350}]},
         "video_versions": None,
     }
 
@@ -42,28 +39,21 @@ def text_post(code="target", **app_info):
     }
 
 
-def target_frame(post):
-    # Shape captured from the route-definition response for the reported URLs.
-    return {
-        "__type": "preloader",
-        "id": "adp_BarcelonaPostPageTargetQueryRelayPreloader_fixture",
-        "result": {"result": {"data": {"media": post}}},
-    }
+def graphql_payload(*posts):
+    # Shape of BarcelonaPostPageDirectQuery: replies list the parent post before the target.
+    return {"data": {"data": {"edges": [{"node": {"thread_items": [{"post": post} for post in posts]}}]}}}
 
 
 class TestThreadsMedia(unittest.IsolatedAsyncioTestCase):
-    async def parse_frames(self, frames, url="https://www.threads.com/@user/post/target"):
-        response = Mock()
-        response.text = "".join("for (;;);" + json.dumps(frame) for frame in frames)
-        client = AsyncMock()
-        client.__aenter__.return_value = client
-        client.post.return_value = response
-
-        with patch("parsehub.provider_api.threads.httpx.AsyncClient", return_value=client):
+    async def parse_posts(self, *posts, url="https://www.threads.com/@user/post/target"):
+        with patch(
+            "parsehub.provider_api.threads.ThreadsAPI._post_graphql",
+            new=AsyncMock(return_value=graphql_payload(*posts)),
+        ):
             return await ParseHub().parse(url)
 
-    async def test_target_preloader_extracts_image(self):
-        result = await self.parse_frames([target_frame(image_post())])
+    async def test_target_post_extracts_image(self):
+        result = await self.parse_posts(image_post())
 
         self.assertEqual(result.content, "圖片貼文")
         self.assertEqual(len(result.media), 1)
@@ -71,14 +61,14 @@ class TestThreadsMedia(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.media[0].url, "https://cdn.example/target.jpg")
         self.assertEqual((result.media[0].width, result.media[0].height), (1080, 1350))
 
-    async def test_target_preloader_extracts_mixed_carousel_in_order(self):
+    async def test_target_post_extracts_mixed_carousel_in_order(self):
         post = {
             "code": "target",
             "caption": {"text": "相簿"},
             "media_type": 8,
             "carousel_media": [image_post("first"), video_post("second"), image_post("third")],
         }
-        result = await self.parse_frames([target_frame(post)])
+        result = await self.parse_posts(post)
 
         self.assertEqual([type(media) for media in result.media], [ImageRef, VideoRef, ImageRef])
         self.assertEqual(
@@ -97,9 +87,7 @@ class TestThreadsMedia(unittest.IsolatedAsyncioTestCase):
                     code,
                     share_info={"quoted_post": None, "quoted_attachment_post": video_post(quoted_code)},
                 )
-                result = await self.parse_frames(
-                    [target_frame(post)], f"https://www.threads.com/@{username}/post/{code}"
-                )
+                result = await self.parse_posts(post, url=f"https://www.threads.com/@{username}/post/{code}")
 
                 self.assertEqual(len(result.media), 1)
                 self.assertIsInstance(result.media[0], VideoRef)
@@ -113,7 +101,7 @@ class TestThreadsMedia(unittest.IsolatedAsyncioTestCase):
         for field in ("quoted_attachment_post", "quoted_post"):
             with self.subTest(field=field):
                 post = text_post(share_info={field: image_post("quoted")})
-                result = await self.parse_frames([target_frame(post)])
+                result = await self.parse_posts(post)
 
                 self.assertEqual(len(result.media), 1)
                 self.assertIsInstance(result.media[0], ImageRef)
@@ -123,7 +111,7 @@ class TestThreadsMedia(unittest.IsolatedAsyncioTestCase):
     async def test_own_media_takes_priority_over_quoted_media(self):
         post = image_post()
         post["text_post_app_info"] = {"share_info": {"quoted_attachment_post": video_post()}}
-        result = await self.parse_frames([target_frame(post)])
+        result = await self.parse_posts(post)
 
         self.assertEqual([media.url for media in result.media], ["https://cdn.example/target.jpg"])
         self.assertIn("引用影片", result.content)
@@ -133,13 +121,12 @@ class TestThreadsMedia(unittest.IsolatedAsyncioTestCase):
             linked_inline_media=image_post("inline"),
             share_info={"quoted_attachment_post": video_post()},
         )
-        result = await self.parse_frames([target_frame(post)])
+        result = await self.parse_posts(post)
 
         self.assertEqual([media.url for media in result.media], ["https://cdn.example/inline.jpg"])
 
     async def test_text_reply_does_not_download_parent_media(self):
-        frames = [{"thread_items": [{"post": image_post("parent")}, {"post": text_post()}]}]
-        result = await self.parse_frames(frames)
+        result = await self.parse_posts(image_post("parent"), text_post())
 
         self.assertEqual(result.media, [])
         self.assertIn("[圖片] 圖片貼文", result.content)
@@ -149,30 +136,7 @@ class TestThreadsMedia(unittest.IsolatedAsyncioTestCase):
         for quote in (None, {"code": "unavailable", "caption": None}):
             with self.subTest(quote=quote):
                 post = text_post(share_info={"quoted_post": None, "quoted_attachment_post": quote})
-                result = await self.parse_frames([target_frame(post)])
+                result = await self.parse_posts(post)
 
                 self.assertEqual(result.media, [])
                 self.assertEqual(result.content, "貼文內容")
-
-    async def test_unrelated_posts_do_not_supply_media(self):
-        frames = [
-            {"thread_items": [{"post": image_post("unrelated")}]},
-            target_frame(image_post("wrong_target")),
-            target_frame(text_post()),
-        ]
-        result = await self.parse_frames(frames)
-
-        self.assertEqual(result.media, [])
-        self.assertEqual(result.content, "貼文內容")
-
-    async def test_legacy_lightbox_preloader_still_extracts_image(self):
-        frames = [
-            {
-                "__type": "preloader",
-                "id": "BarcelonaLightboxDialogRootQueryRelayPreloader_fixture",
-                "result": {"result": {"data": {"data": image_post()}}},
-            }
-        ]
-        result = await self.parse_frames(frames)
-
-        self.assertEqual([media.url for media in result.media], ["https://cdn.example/target.jpg"])

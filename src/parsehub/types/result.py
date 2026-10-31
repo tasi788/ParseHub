@@ -1,3 +1,4 @@
+import asyncio
 import json
 import shutil
 import time
@@ -6,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, ClassVar
+from urllib.parse import urlparse
 
 import aiofiles
 from bs4 import BeautifulSoup
@@ -13,8 +15,9 @@ from markdown import markdown as md_to_html
 from slugify import slugify
 
 from ..config import GlobalConfig
-from ..errors import DeleteError, DownloadError
+from ..errors import DeleteError, DownloadError, DownloadFallbackError, FallbackAttempt
 from ..utils.downloader import download
+from ..utils.fallback import FallbackStage, run_fallback
 from ..utils.helpers import run_sync
 from .callback import ProgressCallback
 from .media_file import AniFile, AnyMediaFile, ImageFile, LivePhotoFile, VideoFile
@@ -30,8 +33,8 @@ class ParseResult(ABC):  # noqa: B024
 
     def __init__(
         self,
-        title: str | None = "",
-        content: str | None = "",
+        title: str = "",
+        content: str = "",
         media: Sequence[AnyMediaRef] | AnyMediaRef | None = None,
         platform: Platform | None = None,
     ):
@@ -42,8 +45,9 @@ class ParseResult(ABC):  # noqa: B024
         :param platform: 平台
         """
         self.raw_url: str = ""
-        self.title = (title or "").strip()
-        self.content = (content or "").strip()
+        self.fallback_errors: list[FallbackAttempt] = []
+        self.title = title.strip()
+        self.content = content.strip()
         self.media = media
         self.platform = platform
         self.name = slugify(
@@ -78,6 +82,10 @@ class ParseResult(ABC):  # noqa: B024
             "media": media,
         }
 
+    def _download_stop(self, e: Exception) -> bool:
+        """下载失败时是否不再尝试后面的备用链接, 平台可覆盖"""
+        return False
+
     async def _do_download(
         self,
         *,
@@ -88,6 +96,7 @@ class ParseResult(ABC):  # noqa: B024
         proxy: str | None = None,
         headers: dict | None = None,
         connections: int = 4,
+        concurrency: int = 4,
     ) -> "DownloadResult":
         """
         执行下载
@@ -98,49 +107,47 @@ class ParseResult(ABC):  # noqa: B024
         :param proxy: 代理
         :param headers: 请求头
         :param connections: 多线程下载连接数, 默认为 4
+        :param concurrency: 多文件并发下载数, 默认为 4
         :return: DownloadResult
         """
         if self.media is None:
-            raise DownloadError("没有可下载的媒体")
+            return DownloadResult(output_dir=output_dir, media=[])
         media_list = list(self.media) if isinstance(self.media, Sequence) else [self.media]
         is_single = not isinstance(self.media, Sequence)
+        concurrency = max(1, concurrency)
+        fallback_errors: list[FallbackAttempt] = []
 
-        result_list: list[AnyMediaFile] = []
-
-        for i, media in enumerate(media_list):
-            dl_progress = None
-            dl_progress_args = ()
-            dl_progress_kwargs: dict = {}
-            if callback and is_single:
-
-                async def _byte_callback(current: int, total: int, *args: Any, **kwargs: Any) -> None:
-                    await callback(current, total, "bytes", *args, **kwargs)
-
-                dl_progress = _byte_callback
-                dl_progress_args = callback_args
-                dl_progress_kwargs = callback_kwargs or {}
-
-            index = i + 1
-
-            try:
-                save_path = (
-                    output_dir.joinpath(f"{self.name}.{media.ext}")
-                    if is_single
-                    else output_dir.joinpath(f"{index:03d}_{self.name}.{media.ext}")
+        async def _download_media(
+            media: AnyMediaRef,
+            stem: str,
+            progress: ProgressCallback | None = None,
+            progress_args: tuple = (),
+            progress_kwargs: dict | None = None,
+        ) -> AnyMediaFile:
+            def _stage(i: int, url: str) -> FallbackStage[str]:
+                return FallbackStage(
+                    f"#{i + 1} {urlparse(url).hostname}",
+                    lambda: download(
+                        url,
+                        output_dir.joinpath(f"{stem}.{media.ext}"),
+                        headers=headers,
+                        proxy=proxy,
+                        progress=progress,
+                        progress_args=progress_args,
+                        progress_kwargs=progress_kwargs,
+                        connections=connections,
+                    ),
                 )
-                f = await download(
-                    media.url,
-                    save_path,
-                    headers=headers,
-                    proxy=proxy,
-                    progress=dl_progress,
-                    progress_args=dl_progress_args,
-                    progress_kwargs=dl_progress_kwargs,
-                    connections=connections,
-                )
-            except Exception as e:
-                shutil.rmtree(output_dir, ignore_errors=True)
-                raise DownloadError(f"下载失败: {e}") from e
+
+            urls = list(dict.fromkeys([media.url, *media.backup_urls]))
+            f, attempts = await run_fallback(
+                [_stage(i, url) for i, url in enumerate(urls)],
+                stop=self._download_stop,
+                wrap=lambda e, _: e if isinstance(e, DownloadError) else DownloadError(f"{type(e).__name__}: {e}"),
+                exhausted=DownloadFallbackError,
+                label=f"{self.platform.display_name if self.platform else ''} 下载",
+            )
+            fallback_errors.extend(attempts)
 
             mf: AnyMediaFile
             match media:
@@ -154,36 +161,78 @@ class ParseResult(ABC):  # noqa: B024
                     mf = LivePhotoFile(path=f, width=media.width, height=media.height, duration=media.duration)
                     if media.video_url:
                         try:
-                            save_path = (
-                                output_dir.joinpath(f"{self.name}_video.{media.video_ext}")
-                                if is_single
-                                else output_dir.joinpath(f"{index:03d}_{self.name}_video.{media.video_ext}")
-                            )
                             vf = await download(
                                 media.video_url,
-                                save_path,
+                                output_dir.joinpath(f"{stem}_video.{media.video_ext}"),
                                 headers=headers,
                                 proxy=proxy,
                                 connections=connections,
                             )
+                        except DownloadError as e:
+                            raise DownloadError(
+                                f"LivePhoto 视频{e.message.removeprefix(DownloadError.MSG)}", status_code=e.status_code
+                            ) from e
                         except Exception as e:
-                            shutil.rmtree(output_dir, ignore_errors=True)
-                            raise DownloadError(f"LivePhoto 视频下载失败: {e}") from e
+                            raise DownloadError(f"LivePhoto 视频: {type(e).__name__}: {e}") from e
                         else:
                             mf.video_path = vf
 
-            result_list.append(mf)
+            return mf
 
-            if callback and not is_single:
-                await callback(
-                    len(result_list),
-                    len(media_list),
-                    "count",
-                    *callback_args,
+        if is_single:
+            media = media_list[0]
+            dl_progress = None
+            dl_progress_args = ()
+            dl_progress_kwargs: dict = {}
+            if callback:
+
+                async def _byte_callback(current: int, total: int, *args: Any, **kwargs: Any) -> None:
+                    await callback(current, total, "bytes", *args, **kwargs)
+
+                dl_progress = _byte_callback
+                dl_progress_args = callback_args
+                dl_progress_kwargs = callback_kwargs or {}
+
+            try:
+                mf = await _download_media(
+                    media,
+                    self.name,
+                    progress=dl_progress,
+                    progress_args=dl_progress_args,
+                    progress_kwargs=dl_progress_kwargs,
                 )
+            except DownloadError:
+                shutil.rmtree(output_dir, ignore_errors=True)
+                raise
+            return DownloadResult(mf, output_dir, fallback_errors)
 
-        result_media = result_list[0] if is_single else result_list
-        return DownloadResult(result_media, output_dir)
+        n = len(media_list)
+        results: list[AnyMediaFile | None] = [None] * n
+        semaphore = asyncio.Semaphore(concurrency)
+        completed = 0
+
+        async def _download_one(i: int, media: AnyMediaRef) -> AnyMediaFile:
+            nonlocal completed
+            async with semaphore:
+                mf = await _download_media(media, f"{i + 1:03d}_{self.name}")
+                results[i] = mf
+                completed += 1
+                if callback:
+                    await callback(completed, n, "count", *callback_args)
+                return mf
+
+        tasks = [asyncio.create_task(_download_one(i, media)) for i, media in enumerate(media_list)]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            shutil.rmtree(output_dir, ignore_errors=True)
+            raise
+
+        result_list = [media for media in results if media is not None]
+        return DownloadResult(result_list, output_dir, fallback_errors)
 
     async def download(
         self,
@@ -195,6 +244,7 @@ class ParseResult(ABC):  # noqa: B024
         proxy: str | None = None,
         save_metadata: bool = False,
         connections: int = 4,
+        concurrency: int = 4,
     ) -> "DownloadResult":
         """
         :param path: 保存路径
@@ -204,6 +254,7 @@ class ParseResult(ABC):  # noqa: B024
         :param proxy: 代理
         :param save_metadata: 保存解析结果为 metadata.json, 默认为 False
         :param connections: 多线程下载连接数, 默认为 4
+        :param concurrency: 多文件并发下载数, 默认为 4
         :return: DownloadResult
 
         Note:
@@ -237,6 +288,7 @@ class ParseResult(ABC):  # noqa: B024
                 callback_kwargs=callback_kwargs,
                 proxy=proxy,
                 connections=connections,
+                concurrency=concurrency,
             )
         except Exception as e:
             shutil.rmtree(output_dir, ignore_errors=True)
@@ -252,6 +304,7 @@ class ParseResult(ABC):  # noqa: B024
         proxy: str | None = None,
         save_metadata: bool = False,
         connections: int = 4,
+        concurrency: int = 4,
     ) -> "DownloadResult":
         """
         :param path: 保存路径
@@ -261,6 +314,7 @@ class ParseResult(ABC):  # noqa: B024
         :param proxy: 代理
         :param save_metadata: 保存解析结果为 metadata.json, 默认为 False
         :param connections: 多线程下载连接数, 默认为 4
+        :param concurrency: 多文件并发下载数, 默认为 4
         :return: DownloadResult
 
         Note:
@@ -283,6 +337,7 @@ class ParseResult(ABC):  # noqa: B024
                 proxy=proxy,
                 save_metadata=save_metadata,
                 connections=connections,
+                concurrency=concurrency,
             )
         )
 
@@ -294,9 +349,9 @@ class VideoParseResult(ParseResult):
 
     def __init__(
         self,
-        title: str | None = "",
+        title: str = "",
         video: str | VideoRef | None = None,
-        content: str | None = "",
+        content: str = "",
     ):
         video = VideoRef(url=video) if isinstance(video, str) else video
         super().__init__(
@@ -313,9 +368,9 @@ class ImageParseResult(ParseResult):
 
     def __init__(
         self,
-        title: str | None = "",
+        title: str = "",
         photo: Sequence[str | ImageRef | AniRef | LivePhotoRef] | None = None,
-        content: str | None = "",
+        content: str = "",
     ):
         media = [ImageRef(url=p) if isinstance(p, str) else p for p in photo] if photo else None
         super().__init__(title=title, media=media, content=content)
@@ -328,9 +383,9 @@ class MultimediaParseResult(ParseResult):
 
     def __init__(
         self,
-        title: str | None = "",
+        title: str = "",
         media: Sequence[AnyMediaRef] | None = None,
-        content: str | None = "",
+        content: str = "",
     ):
         super().__init__(title=title, media=media, content=content)
 
@@ -342,16 +397,16 @@ class RichTextParseResult(ParseResult):
 
     def __init__(
         self,
-        title: str | None = "",
+        title: str = "",
         media: Sequence[AnyMediaRef] | None = None,
-        markdown_content: str | None = "",
+        markdown_content: str = "",
     ):
         """
         :param title: 标题
         :param media: 文章中的媒体
         :param markdown_content: markdown 格式正文
         """
-        self.markdown_content = markdown_content or ""
+        self.markdown_content = markdown_content
         super().__init__(title=title, media=media, content=self.plaintext_content)
 
     def __repr__(self) -> str:
@@ -380,14 +435,21 @@ class RichTextParseResult(ParseResult):
 
 
 class DownloadResult:
-    def __init__(self, media: AnyMediaFile | Sequence[AnyMediaFile], output_dir: str | Path):
+    def __init__(
+        self,
+        media: AnyMediaFile | Sequence[AnyMediaFile],
+        output_dir: str | Path,
+        fallback_errors: list[FallbackAttempt] | None = None,
+    ):
         """
         下载结果
         :param media: 本地媒体路径
         :param output_dir: 输出目录
+        :param fallback_errors: 下载成功前失败的链接
         """
         self.media = media
         self.output_dir = Path(output_dir).resolve()
+        self.fallback_errors = fallback_errors or []
 
     def delete(self) -> None:
         try:

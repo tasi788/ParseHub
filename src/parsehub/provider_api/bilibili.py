@@ -8,9 +8,11 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import reduce
 from hashlib import md5
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import httpx
+
+from ..errors import ContentUnavailableError
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
@@ -55,6 +57,9 @@ class BiliAPI:
         headers |= {
             "referer": f"https://t.bilibili.com/{dyn_id}",
         }
+        # buvid3 失效会触发 -352 风控，每次现取一枚匿名指纹，覆盖配置里的旧值
+        b3, b4 = await self.get_buvid()
+        cookie = {**(cookie or {}), "buvid3": b3, "buvid4": b4}
         response = await self._get_client().get(
             "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail",
             headers=headers,
@@ -68,7 +73,7 @@ class BiliAPI:
                 case -352:
                     raise Exception("获取动态信息失败: -352 风控限制")
                 case 4101152:
-                    raise Exception("动态不可见")
+                    raise ContentUnavailableError("动态不可见")
                 case _:
                     raise Exception(f"获取动态信息失败: {mj}")
         return BiliDynamic.parse(cast(dict[str, Any], data))
@@ -245,12 +250,12 @@ class BiliImage:
 
 @dataclass(kw_only=True)
 class BiliDynamic:
-    title: str | None = None
-    content: str | None = None
+    title: str | None = ""
+    content: str | None = ""
     images: list[BiliImage] | None = None
 
     @classmethod
-    def parse(cls, data: dict) -> "BiliDynamic":
+    def parse(cls, data: dict) -> Self:
         module_dynamic: dict = data["item"]["modules"]["module_dynamic"]
         major: dict | None = module_dynamic.get("major", None)
         if not major:
@@ -259,9 +264,9 @@ class BiliDynamic:
             return cls._parse_major(module_dynamic, major)
 
     @classmethod
-    def _parse_major(cls, module_dynamic: dict, major: dict) -> "BiliDynamic":
+    def _parse_major(cls, module_dynamic: dict, major: dict) -> Self:
         major_type = major["type"]
-        major_parsers: dict[MajorType, Callable[[dict, dict], BiliDynamic]] = {
+        major_parsers: dict[MajorType, Callable[[dict, dict], Self]] = {
             MajorType.MAJOR_TYPE_MEDIALIST: cls._parse_medialist,
             MajorType.MAJOR_TYPE_UPOWER_COMMON: cls._parse_upower_common,
             MajorType.MAJOR_TYPE_COMMON: cls._parse_common,
@@ -279,30 +284,30 @@ class BiliDynamic:
         return major_parser(module_dynamic, major)
 
     @classmethod
-    def _parse_pgc_union(cls, _: dict, major: dict) -> "BiliDynamic":
+    def _parse_pgc_union(cls, _: dict, major: dict) -> Self:
         pgc = major["pgc"]
         return cls(title=pgc["title"], images=[BiliImage(url=pgc["cover"])])
 
     @classmethod
-    def _parse_forward(cls, module_dynamic: dict) -> "BiliDynamic":
+    def _parse_forward(cls, module_dynamic: dict) -> Self:
         return cls(content=cls._get_desc_text(module_dynamic))
 
     @classmethod
-    def _parse_av(cls, module_dynamic: dict, major: dict):
+    def _parse_av(cls, module_dynamic: dict, major: dict) -> Self:
         if content := cls._get_desc_text(module_dynamic):
             return cls(content=content)
         archive = major["archive"]
         return cls(title=archive["title"], content=archive["desc"], images=cls._get_major_cover(archive))
 
     @classmethod
-    def _parse_music(cls, module_dynamic: dict, major: dict):
+    def _parse_music(cls, module_dynamic: dict, major: dict) -> Self:
         if content := cls._get_desc_text(module_dynamic):
             return cls(content=content)
         music = major["music"]
         return cls(title=music["title"], images=cls._get_major_cover(music))
 
     @classmethod
-    def _parse_opus(cls, _: dict, major: dict) -> "BiliDynamic":
+    def _parse_opus(cls, _: dict, major: dict) -> Self:
         opus = major["opus"]
         images = None
         if pics := opus["pics"]:
@@ -312,14 +317,14 @@ class BiliDynamic:
         return cls(title=opus["title"], content=opus["summary"]["text"], images=images)
 
     @classmethod
-    def _parse_common(cls, module_dynamic: dict, major: dict):
+    def _parse_common(cls, module_dynamic: dict, major: dict) -> Self:
         if content := cls._get_desc_text(module_dynamic):
             return cls(content=content)
         common = major["common"]
         return cls(title=common["title"], content=common["desc"], images=cls._get_major_cover(common))
 
     @classmethod
-    def _parse_live(cls, module_dynamic: dict, major: dict):
+    def _parse_live(cls, module_dynamic: dict, major: dict) -> Self:
         if content := cls._get_desc_text(module_dynamic):
             return cls(content=content)
         live = major["live"]
@@ -327,14 +332,14 @@ class BiliDynamic:
         return cls(title=live["title"], content=content, images=cls._get_major_cover(live))
 
     @classmethod
-    def _parse_medialist(cls, module_dynamic: dict, major: dict):
+    def _parse_medialist(cls, module_dynamic: dict, major: dict) -> Self:
         if content := cls._get_desc_text(module_dynamic):
             return cls(content=content)
         medialist = major["medialist"]
         return cls(title=medialist["title"], content=medialist["sub_title"], images=cls._get_major_cover(medialist))
 
     @classmethod
-    def _parse_courses(cls, module_dynamic: dict, major: dict):
+    def _parse_courses(cls, module_dynamic: dict, major: dict) -> Self:
         if content := cls._get_desc_text(module_dynamic):
             return cls(content=content)
         courses = major["courses"]
@@ -342,14 +347,14 @@ class BiliDynamic:
         return cls(title=courses["title"], content=content, images=cls._get_major_cover(courses))
 
     @classmethod
-    def _parse_ugc_season(cls, module_dynamic: dict, major: dict):
+    def _parse_ugc_season(cls, module_dynamic: dict, major: dict) -> Self:
         if content := cls._get_desc_text(module_dynamic):
             return cls(content=content)
         ugc_season = major["ugc_season"]
         return cls(title=ugc_season["title"], content=ugc_season["desc"], images=cls._get_major_cover(ugc_season))
 
     @classmethod
-    def _parse_upower_common(cls, module_dynamic: dict, major: dict):
+    def _parse_upower_common(cls, module_dynamic: dict, major: dict) -> Self:
         if content := cls._get_desc_text(module_dynamic):
             return cls(content=content)
         upower_common = major["upower_common"]
@@ -361,10 +366,10 @@ class BiliDynamic:
         return cls(title=title)
 
     @staticmethod
-    def _get_desc_text(module_dynamic: dict) -> str | None:
+    def _get_desc_text(module_dynamic: dict) -> str:
         if desc := module_dynamic["desc"]:
             return str(desc["text"]).strip()
-        return None
+        return ""
 
     @staticmethod
     def _get_major_cover(major_content: dict) -> list[BiliImage] | None:

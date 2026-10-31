@@ -1,4 +1,12 @@
-from ..errors import DownloadError, ParseError
+from ..errors import (
+    ContentUnavailableError,
+    ContentUnavailableFallbackError,
+    DownloadError,
+    DownloadFallbackError,
+    FallbackAttempt,
+    FallbackError,
+    ParseError,
+)
 from .callback import ProgressCallback, ProgressUnit
 from .media_file import AniFile, AnyMediaFile, ImageFile, LivePhotoFile, MediaFile, VideoFile
 from .media_ref import AniRef, AnyMediaRef, ImageRef, LivePhotoRef, MediaRef, VideoRef
@@ -16,7 +24,12 @@ from .result import (
 
 __all__ = [
     "DownloadError",
+    "DownloadFallbackError",
     "ParseError",
+    "ContentUnavailableError",
+    "FallbackAttempt",
+    "FallbackError",
+    "ContentUnavailableFallbackError",
     "MediaRef",
     "AniRef",
     "VideoRef",

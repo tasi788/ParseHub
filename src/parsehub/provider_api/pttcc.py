@@ -7,7 +7,7 @@ import httpx
 from bs4 import BeautifulSoup
 from markdownify import MarkdownConverter
 
-from ..config import GlobalConfig
+from ..utils.helpers import UA
 
 
 @dataclass
@@ -24,7 +24,7 @@ class PTTCC:
             request_cookies.update(cookies)
 
         async with httpx.AsyncClient(
-            headers={"User-Agent": GlobalConfig.ua},
+            headers={"User-Agent": UA},
             proxy=proxy,
             cookies=request_cookies,
         ) as client:

@@ -11,6 +11,8 @@
 
 轻量, 异步, 开箱即用的社交媒体解析与媒体下载库, 支持 17+ 平台
 
+简体中文 | [English](README.en.md)
+
 [安装](#-安装) · [快速开始](#-快速开始) · [高级用法](#-高级用法) · [TG Bot](https://github.com/z-mio/parse_hub_bot)
 
 </div>
@@ -28,26 +30,32 @@
 
 ## 🌐 支持平台
 
-| 平台              | 视频 | 图文 | 其他    |
-|-----------------|:--:|:-:|-------|
-| **Twitter / X** | ✅  | ✅ |       |
-| **Instagram**   | ✅  | ✅ |       |
-| **YouTube**     | ✅  |   | 🎵 音乐 |
-| **Facebook**    | ✅  |   |       |
-| **Threads**     | ✅  | ✅ |       |
-| **Bilibili**    | ✅  |   | 📝 动态 |
-| **抖音**          | ✅  | ✅ |       |
-| **TikTok**      | ✅  | ✅ |       |
-| **微博**          | ✅  | ✅ |       |
-| **小红书**         | ✅  | ✅ |       |
-| **贴吧**          | ✅  | ✅ |       |
-| **微信公众号**       |    | ✅ |       |
-| **快手**          | ✅  |   |       |
-| **酷安**          |    | ✅ |       |
-| **皮皮虾**         | ✅  | ✅ |       |
-| **最右**          | ✅  | ✅ |       |
-| **小黑盒**         | ✅  | ✅ |       |
-| **Snapchat**         | ✅  |   |       |
+| 平台            | 视频 | 图文 | 其他                      |
+|-----------------|:----:|:----:|---------------------------|
+| **Twitter / X** |  ✅  |  ✅  | 📝 文章                   |
+| **Instagram**   |  ✅  |  ✅  |                           |
+| **YouTube**     |  ✅  |      | 🎵 音乐                   |
+| **Facebook**    |  ✅  |      |                           |
+| **Threads**     |  ✅  |  ✅  |                           |
+| **Bilibili**    |  ✅  |      | 📝 动态                   |
+| **抖音**        |  ✅  |  ✅  | ☀️日常                    |
+| **TikTok**      |  ✅  |  ✅  |                           |
+| **微博**        |  ✅  |  ✅  |                           |
+| **小红书**      |  ✅  |  ✅  |                           |
+| **贴吧**        |  ✅  |  ✅  |                           |
+| **微信公众号**  |      |  ✅  |                           |
+| **微信视频号**  |  ✅  |      |                           |
+| **快手**        |  ✅  |  ✅  |                           |
+| **酷安**        |      |  ✅  |                           |
+| **皮皮虾**      |  ✅  |  ✅  |                           |
+| **最右**        |  ✅  |  ✅  |                           |
+| **小黑盒**      |  ✅  |  ✅  |                           |
+| **Snapchat**    |  ✅  |      |                           |
+| **知乎**        |  ✅  |  ✅  | 🐶 问答, 专栏, 圈子, 日报 |
+| **豆瓣**        |  ✅  |  ✅  | 👥 小组话题               |
+| **Bangumi**     |      |  ✅  | 💬 条目讨论, 日志, 小组话题 |
+| **今日头条**    |  ✅  |  ✅  | 📰 文章, 微头条 |
+| **Medium**      |  ✅  |  ✅  | 📰 文章 |
 
 ## 📦 安装
 
@@ -89,14 +97,14 @@ ph d "https://example.com/post/1"
 
 #### 常用命令
 
-| 命令                                               | 说明          |
-|--------------------------------------------------|-------------|
-| `ph ls`                                          | 查看支持的平台     |
+| 命令                                             | 说明                   |
+|--------------------------------------------------|------------------------|
+| `ph ls`                                          | 查看支持的平台         |
 | `ph set proxy <platform> <proxy>`                | 设置解析代理和下载代理 |
-| `ph set proxy <platform> <proxy> --for download` | 只设置下载代理     |
-| `ph set cookie <platform>`                       | 保存平台 Cookie |
-| `ph set list`                                    | 查看配置列表      |
-| `ph set show <platform>`                         | 查看平台配置      |
+| `ph set proxy <platform> <proxy> --for download` | 只设置下载代理         |
+| `ph set cookie <platform>`                       | 保存平台 Cookie        |
+| `ph set list`                                    | 查看配置列表           |
+| `ph set show <platform>`                         | 查看平台配置           |
 
 配置会自动按平台应用到后续解析和下载; 临时覆盖时仍可直接传参数:
 
@@ -162,12 +170,16 @@ print(result)
 
 - `Twitter / X`
 - `Instagram`
+- `Threads`
 - `YouTube`
 - `Bilibili`
 - `抖音`
 - `TikTok`
 - `快手`
 - `小红书`
+- `知乎`
+- `豆瓣`
+- `微信视频号`（需要填腾讯元宝 yuanbao.tencent.com 登录后的 Cookie）
 
 ```python
 from parsehub import ParseHub
@@ -266,6 +278,31 @@ except ParseError as exc:
 
 ---
 
+### 启用日志
+
+```python
+from loguru import logger
+
+logger.enable('parsehub')
+```
+
+---
+
+## 🤝 参与贡献
+
+欢迎提交 Pull Request 或 Issue!
+
+- Bug 反馈请附上相关 URL 和日志信息
+
+### 开发规范
+
+提交代码前请至少执行:
+
+```bash
+ruff format && ruff check --fix && uv run mypy
+uv run pytest
+```
+
 ## 🤝 参考项目
 
 - [Evil0ctal/Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API)
@@ -273,10 +310,12 @@ except ParseError as exc:
 - [instaloader/instaloader](https://github.com/instaloader/instaloader)
 - [SocialSisterYi/bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)
 - [Nemo2011/bilibili-api](https://github.com/Nemo2011/bilibili-api)
+- [cv-cat/ZhihuApis](https://github.com/cv-cat/ZhihuApis)
+- [ucmao/media-parser](https://github.com/ucmao/media-parser)
 
 ## 📜 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源
 
 ---
 

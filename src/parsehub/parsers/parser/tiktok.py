@@ -70,6 +70,7 @@ class TikTokVideoParseResult(VideoParseResult):
         proxy: str | None = None,
         headers: dict | None = None,
         connections: int = 4,
+        concurrency: int = 4,
     ) -> "DownloadResult":
         headers = {
             "Referer": "https://www.tiktok.com/",
@@ -82,6 +83,7 @@ class TikTokVideoParseResult(VideoParseResult):
             proxy=proxy,
             headers=headers,
             connections=connections,
+            concurrency=concurrency,
         )
 
 
@@ -235,8 +237,8 @@ class TikTokApiResult:
                 image_list.append(
                     ImageRef(
                         url=url,
-                        height=as_int(display_image.get("height") or display_image.get("Height")),
-                        width=as_int(display_image.get("width") or display_image.get("Width")),
+                        height=as_int(display_image.get("height") or image.get("imageHeight")),
+                        width=as_int(display_image.get("width") or image.get("imageWidth")),
                     )
                 )
 

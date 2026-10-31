@@ -1,6 +1,6 @@
 [project]
 name = "parsehub"
-version = "2.0.40"
+version = "2.3.17"
 description = "轻量、异步、开箱即用的社交媒体聚合解析库"
 readme = "README.md"
 requires-python = ">=3.12.0"
@@ -25,19 +25,23 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "tenacity>=8.5.0",
     "urlextract>=1.9.0",
-    "yt-dlp[default]",
+    "yt-dlp[default]>=2026.10.26.220202.dev0",
     "lxml>=5.3.0",
     "pydantic>=1.10.19",
     "markdownify>=1.1.0",
     "markdown>=3.7",
+    "json5>=0.12",
     "requests",
-    "httpx>=0.24.1",
+    "httpx[socks]>=0.24.1",
     "pillow>=12.1.0",
     "python-slugify[unidecode]>=8.0.4",
     "opencv-python-headless>=4.13.0.92",
     "cryptography>=49.0.0",
     "gmssl>=3.2.2",
     "stealth-requests>=2.0.4",
+    "signerpy>=0.12.0",
+    "curl-cffi>=0.13",
+    "xhshow>=0.2.0",
 ]
 
 [project.scripts]
@@ -66,6 +70,7 @@ Issues = "https://github.com/z-mio/parsehub/issues"
 
 [tool.ruff]
 line-length = 120
+exclude = ["test/_*.py"]
 
 [tool.ruff.lint]
 select = [

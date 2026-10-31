@@ -9,8 +9,8 @@ from typing import Literal, NamedTuple
 import httpx
 from loguru import logger
 
-from ..config import GlobalConfig
-from ..types import ParseError
+from ..types import ContentUnavailableError, ParseError
+from ..utils.helpers import UA
 
 
 class Twitter:
@@ -30,7 +30,7 @@ class Twitter:
             "accept-language": "zh-CN,zh;q=0.9",
             "authorization": self.authorization,
             "content-type": "application/json",
-            "user-agent": GlobalConfig.ua,
+            "user-agent": UA,
             "x-twitter-active-user": "yes",
             "x-twitter-client-language": "zh-cn",
         }
@@ -86,7 +86,7 @@ class Twitter:
             self.fallback_api_url.format(tweet_id=tweet_id),
             headers={
                 "accept": "application/json",
-                "user-agent": GlobalConfig.ua,
+                "user-agent": UA,
             },
             follow_redirects=True,
         )
@@ -146,7 +146,7 @@ class Twitter:
 
         result = result["data"]["tweetResult"].get("result")
         if not result:
-            raise ParseError("error -4: 帖子或用户不存在")
+            raise ContentUnavailableError("error -4: 帖子或用户不存在")
 
         if tweet := result.get("tweet"):
             tweet_id = tweet.get("rest_id", {})
@@ -158,6 +158,13 @@ class Twitter:
         if not legacy:
             if result.get("__typename") == "TweetTombstone":
                 raise Exception("error -2: 该推文开启了限制, 匿名用户无法查看")
+            match result.get("reason"):
+                case "Suspended":
+                    raise ContentUnavailableError("error -5: 这个帖子来自一个被冻结的账号")
+                case "BounceDeleted":
+                    raise ContentUnavailableError("error -5: 这个帖子违反了 X 规则")
+                case "Protected":
+                    raise Exception("error -3: 你无法查看这个帖子，因为该账号所有者限制了可以查看其帖子的用户")
             raise Exception(f"error -3: {result.get('reason')}")
 
         if article := result.get("article", {}):
@@ -240,7 +247,7 @@ class TwitterTweet:
     def __init__(
         self,
         tweet_id: str,
-        full_text: str | None = None,
+        full_text: str = "",
         media: list[TwitterVideo | TwitterPhoto | TwitterAni] | None = None,
         article: TwitterArticle | None = None,
     ):
