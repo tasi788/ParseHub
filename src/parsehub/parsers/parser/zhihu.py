@@ -2,6 +2,7 @@ from ...provider_api.zhihu import ZhihuAPI, ZhihuPin, ZhihuPinType, ZhihuQA, Zhi
 from ...types import (
     ImageParseResult,
     ImageRef,
+    LoginRequiredError,
     MultimediaParseResult,
     Platform,
     RichTextParseResult,
@@ -14,13 +15,13 @@ from ..base.base import BaseParser
 class ZhihuParser(BaseParser):
     __platform__ = Platform.ZHIHU
     __supported_type__ = ["问答", "专栏", "圈子", "日报"]
-    __match__ = r"^(http(s)?://)?(www|zhuanlan|daily).zhihu.com/(pin|question|p|story|appview/p)/.*"
+    __match__ = r"^(http(s)?://)?(www|zhuanlan|daily).zhihu.com/(pin|question|answer|p|story|appview/p)/.*"
 
     async def _do_parse(
         self, raw_url: str
     ) -> RichTextParseResult | MultimediaParseResult | ImageParseResult | VideoParseResult:
         if not (c := self.cookie.get_value()):
-            raise ValueError("知乎需要配置已登录的 Cookie")
+            raise LoginRequiredError("配置已登录的 Cookie")
         result = await ZhihuAPI(cookie=c, proxy=self.proxy).parse(raw_url)
         match result:
             case ZhihuQA():

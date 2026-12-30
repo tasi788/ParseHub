@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from loguru import logger
 
-from .. import ParseError
+from .. import LoginRequiredError, ParseError
 from ..utils.helpers import UA
 
 
@@ -116,7 +116,7 @@ class KuaiShouAPI:
             response.raise_for_status()
             raw_data = response.json()
             if not (data := raw_data.get("data")):
-                raise Exception("did 未填")
+                raise LoginRequiredError("cookie 未填 did")
             if err := raw_data.get("errors"):
                 match err[0]["message"]:
                     case "Need captcha":
@@ -130,8 +130,6 @@ class KuaiShouAPI:
 
     @staticmethod
     def get_video_id(url: str) -> str:
-        if "/photo/" in url:
-            raise ValueError("暂不支持图文解析")
         return url.split("/")[-1]
 
 
@@ -584,7 +582,7 @@ class KuaishouParser:
             if self.page_type not in ("ATLAS", "VIDEO"):
                 return []
             atlas_variants = self._get_atlas_variants()
-            preferred_atlas = next(
+            preferred_atlas: dict[str, Any] = next(
                 (atlas for atlas in atlas_variants if self._atlas_is_webp(atlas)),
                 atlas_variants[0] if atlas_variants else {},
             )

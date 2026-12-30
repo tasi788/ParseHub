@@ -37,7 +37,7 @@ A lightweight, asynchronous, ready-to-use social media parser and media download
 | **YouTube**     |  ✅   |             | 🎵 Music                              |
 | **Facebook**    |  ✅   |             |                                       |
 | **Threads**     |  ✅   |     ✅      |                                       |
-| **Bilibili**    |  ✅   |             | 📝 Updates                            |
+| **Bilibili**    |  ✅   |             | 📝 Updates, 🎵 Music                  |
 | **Douyin**      |  ✅   |     ✅      | ☀️ Daily posts                        |
 | **TikTok**      |  ✅   |     ✅      |                                       |
 | **Weibo**       |  ✅   |     ✅      |                                       |
@@ -56,6 +56,7 @@ A lightweight, asynchronous, ready-to-use social media parser and media download
 | **Bangumi**     |       |     ✅      | 💬 Subject discussions, blogs, group topics |
 | **Toutiao**     |  ✅   |     ✅      | 📰 Articles, Weitoutiao posts |
 | **Medium**      |  ✅   |     ✅      | 📰 Articles |
+| **Jandan**      |       |     ✅      | 📰 Articles, 💬 Topics |
 
 ## 📦 Installation
 

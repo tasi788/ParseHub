@@ -5,11 +5,14 @@ from ..errors import (
     DownloadFallbackError,
     FallbackAttempt,
     FallbackError,
+    InvalidUrlError,
+    LoginRequiredError,
     ParseError,
+    UnsupportedError,
 )
 from .callback import ProgressCallback, ProgressUnit
-from .media_file import AniFile, AnyMediaFile, ImageFile, LivePhotoFile, MediaFile, VideoFile
-from .media_ref import AniRef, AnyMediaRef, ImageRef, LivePhotoRef, MediaRef, VideoRef
+from .media_file import AniFile, AnyMediaFile, ImageFile, LivePhotoFile, MediaFile, MusicFile, VideoFile
+from .media_ref import AniRef, AnyMediaRef, ImageRef, LivePhotoRef, MediaRef, MusicRef, VideoRef
 from .platform import Platform
 from .post import PostType
 from .result import (
@@ -17,6 +20,7 @@ from .result import (
     DownloadResult,
     ImageParseResult,
     MultimediaParseResult,
+    MusicParseResult,
     ParseResult,
     RichTextParseResult,
     VideoParseResult,
@@ -27,18 +31,23 @@ __all__ = [
     "DownloadFallbackError",
     "ParseError",
     "ContentUnavailableError",
+    "UnsupportedError",
+    "InvalidUrlError",
+    "LoginRequiredError",
     "FallbackAttempt",
     "FallbackError",
     "ContentUnavailableFallbackError",
     "MediaRef",
     "AniRef",
     "VideoRef",
+    "MusicRef",
     "ImageRef",
     "LivePhotoRef",
     "DownloadResult",
     "ParseResult",
     "ImageParseResult",
     "VideoParseResult",
+    "MusicParseResult",
     "MultimediaParseResult",
     "RichTextParseResult",
     "AnyMediaRef",
@@ -49,6 +58,7 @@ __all__ = [
     "ImageFile",
     "AniFile",
     "LivePhotoFile",
+    "MusicFile",
     "AnyMediaFile",
     "ProgressCallback",
     "ProgressUnit",

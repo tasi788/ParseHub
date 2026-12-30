@@ -5,11 +5,12 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
+from urllib.parse import urlparse
 
-import httpx
+from curl_cffi import requests
 from loguru import logger
 
-from ..types import ContentUnavailableError, ParseError
+from ..types import ContentUnavailableError, InvalidUrlError, ParseError
 from ..utils.helpers import UA
 
 
@@ -25,7 +26,7 @@ class Twitter:
         self.cookie = cookie
 
     async def fetch_tweet(self, url: str) -> TwitterTweet:
-        tweet_id = self.get_id_by_url(url)
+        content_id = self.get_id_by_url(url)
         headers = {
             "accept-language": "zh-CN,zh;q=0.9",
             "authorization": self.authorization,
@@ -41,8 +42,6 @@ class Twitter:
             cookie = self.cookie
 
         params = {
-            "variables": f'{{"tweetId":"{tweet_id}","withComm'
-            f'unity":false,"includePromotedContent":false,"withVoice":false}}',
             "features": '{"creator_subscriptions_tweet_preview_api_enabled":true,'
             '"communities_web_enable_tweet_community_results_fetch":true,'
             '"c9s_tweet_anatomy_moderator_badge_enabled":true,"tweetypie_unmention_optimization_enabled":true,'
@@ -65,31 +64,39 @@ class Twitter:
             "fieldToggles": '{"withArticleRichContentState":true,"withArticlePlainText":false}',
         }
 
-        async with httpx.AsyncClient(proxy=self.proxy) as client:
+        async with requests.AsyncSession(
+            impersonate="chrome", proxy=self.proxy, headers=headers, cookies=cookie
+        ) as client:
+            tweet_id = content_id
+            if urlparse(url).path.startswith("/i/article/"):
+                tweet_id = await self._resolve_article_tweet_id(client, content_id)
+            params["variables"] = (
+                f'{{"tweetId":"{tweet_id}","withComm'
+                f'unity":false,"includePromotedContent":false,"withVoice":false}}'
+            )
             response = await client.get(
                 "https://api.twitter.com/graphql/kPLTRmMnzbPTv70___D06w/TweetResultByRestId",
                 params=params,
-                headers=headers,
-                cookies=cookie,
             )
             try:
                 response.raise_for_status()
-            except httpx.HTTPError as graphql_error:
+            except requests.exceptions.HTTPError as graphql_error:
                 try:
-                    return await self._fetch_fallback(client, tweet_id)
+                    return await self._fetch_fallback(tweet_id)
                 except Exception as fallback_error:
                     raise ParseError(f"Twitter fallback failed: {fallback_error}") from graphql_error
         return self.parse(response.json())
 
-    async def _fetch_fallback(self, client: httpx.AsyncClient, tweet_id: str) -> TwitterTweet:
-        response = await client.get(
-            self.fallback_api_url.format(tweet_id=tweet_id),
-            headers={
-                "accept": "application/json",
-                "user-agent": UA,
-            },
-            follow_redirects=True,
-        )
+    async def _fetch_fallback(self, tweet_id: str) -> TwitterTweet:
+        # 独立会话: GraphQL 会话带有 X 的 cookie 和 token, 不能发给第三方
+        async with requests.AsyncSession(impersonate="chrome", proxy=self.proxy) as client:
+            response = await client.get(
+                self.fallback_api_url.format(tweet_id=tweet_id),
+                headers={
+                    "accept": "application/json",
+                    "user-agent": UA,
+                },
+            )
         response.raise_for_status()
         payload = response.json()
         tweet = payload.get("tweet")
@@ -140,6 +147,24 @@ class Twitter:
             media=media or None,
         )
 
+    @staticmethod
+    async def _resolve_article_tweet_id(client: requests.AsyncSession, article_id: str) -> str:
+        response = await client.get(
+            "https://api.twitter.com/graphql/zrSRXJmE1vj37AUmkh2oGg/ArticleRedirectScreenQuery",
+            params={"variables": f'{{"articleEntityId":"{article_id}"}}'},
+        )
+        response.raise_for_status()
+        data = response.json()
+        if errors := data.get("errors"):
+            raise ParseError(errors[0]["message"])
+        try:
+            tweet_id = data["data"]["article_result_by_rest_id"]["result"]["metadata"]["tweet_results"]["rest_id"]
+        except (KeyError, TypeError) as e:
+            raise ParseError("ArticleRedirectScreenQuery 未返回推文 ID") from e
+        if not isinstance(tweet_id, str) or not tweet_id:
+            raise ParseError("ArticleRedirectScreenQuery 未返回推文 ID")
+        return tweet_id
+
     def parse(self, result: dict) -> TwitterTweet:
         if e := result.get("errors"):
             raise Exception(f"error -1: {e[0]['message']}")
@@ -157,28 +182,35 @@ class Twitter:
 
         if not legacy:
             if result.get("__typename") == "TweetTombstone":
-                raise Exception("error -2: 该推文开启了限制, 匿名用户无法查看")
+                raise ContentUnavailableError("error -2: 该推文开启了限制, 匿名用户无法查看")
             match result.get("reason"):
                 case "Suspended":
                     raise ContentUnavailableError("error -5: 这个帖子来自一个被冻结的账号")
                 case "BounceDeleted":
                     raise ContentUnavailableError("error -5: 这个帖子违反了 X 规则")
                 case "Protected":
-                    raise Exception("error -3: 你无法查看这个帖子，因为该账号所有者限制了可以查看其帖子的用户")
+                    raise ContentUnavailableError(
+                        "error -3: 你无法查看这个帖子，因为该账号所有者限制了可以查看其帖子的用户"
+                    )
             raise Exception(f"error -3: {result.get('reason')}")
 
         if article := result.get("article", {}):
             ta = ArticleRenderer(article["article_results"]["result"]).render()
             return TwitterTweet(tweet_id=tweet_id, article=ta)
 
+        legacy_entities = legacy.get("entities", {})
         if note_tweet := result.get("note_tweet"):
-            full_text = note_tweet.get("note_tweet_results", {}).get("result", {}).get("text", None)
+            note_result = note_tweet.get("note_tweet_results", {}).get("result", {})
+            full_text = note_result.get("text", None)
+            entities = note_result.get("entity_set", {})
             if not full_text:
                 full_text = legacy.get("full_text", "")
+                entities = legacy_entities
         else:
             full_text = legacy.get("full_text", "")
+            entities = legacy_entities
 
-        media = legacy["entities"].get("media", [])
+        media = legacy_entities.get("media", [])
         media_list: list[TwitterVideo | TwitterPhoto | TwitterAni] = []
         for i in media:
             original_info = i.get("original_info", {})
@@ -217,7 +249,22 @@ class Twitter:
                         )
                     )
 
-        return TwitterTweet(tweet_id=tweet_id, full_text=full_text, media=media_list or None)
+        return TwitterTweet(
+            tweet_id=tweet_id,
+            full_text=Twitter.process_text(full_text, entities=entities, media_entities=media),
+            media=media_list or None,
+        )
+
+    @staticmethod
+    def process_text(text: str, entities: dict | None = None, media_entities: list[dict] | None = None) -> str:
+        processed = text or ""
+        for media in media_entities or []:
+            if url := media.get("url"):
+                processed = processed.replace(url, "")
+        for url_entity in (entities or {}).get("urls", []):
+            if (url := url_entity.get("url")) and (expanded_url := url_entity.get("expanded_url")):
+                processed = processed.replace(url, expanded_url)
+        return processed.strip()
 
     @staticmethod
     def _build_img_url(url: str, size: Literal["orig", "large", "medium", "small", "thumb"]):
@@ -226,9 +273,9 @@ class Twitter:
 
     @staticmethod
     def get_id_by_url(url: str) -> str:
-        match = re.search(r"status/(\d+)", url)
+        match = re.search(r"(?:status|article)/(\d+)", url)
         if not match:
-            raise ValueError(f"Invalid tweet url: {url}")
+            raise InvalidUrlError(url)
         return match[1]
 
     def check_cookie(self) -> bool:
@@ -252,7 +299,7 @@ class TwitterTweet:
         article: TwitterArticle | None = None,
     ):
         self.tweet_id = tweet_id
-        self.full_text = re.sub(r"https://t\.co/[^\s,]+$", "", full_text or "") if media else full_text
+        self.full_text = full_text or ""
         self.media = media
         self.article = article
 

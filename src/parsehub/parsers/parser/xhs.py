@@ -1,5 +1,6 @@
 import re
 from typing import Union
+from urllib.parse import urlsplit
 
 from ...provider_api.xhs import MOBILE_HEADERS, PC_HEADERS, XHSAPI, XHSMedia, XHSMediaType, XHSPost, XHSPostType
 from ...types import (
@@ -7,9 +8,11 @@ from ...types import (
     ImageParseResult,
     ImageRef,
     LivePhotoRef,
+    LoginRequiredError,
     MultimediaParseResult,
     ParseError,
     Platform,
+    UnsupportedError,
     VideoParseResult,
     VideoRef,
 )
@@ -19,18 +22,22 @@ from ..base.base import BaseParser, FallbackStage
 class XHSParser(BaseParser):
     __platform__ = Platform.XHS
     __supported_type__ = ["视频", "图文"]
-    __match__ = r"^(http(s)?://)?.+(xiaohongshu|xhslink).(com|cn)/.+"
-    __redirect_keywords__ = ["xhslink"]
+    __match__ = r"^(http(s)?://)?.+(xiaohongshu|xhslink|rednote).(com|cn)/.+"
+    __redirect_keywords__ = ["xhslink", "r.rednote.com"]
     __after_clean_parameters__ = ["xsec_token", "xsec_source"]
 
     async def get_raw_url(self, url: str, *, clean_all: bool = False, headers: dict | None = None) -> str:
         url = await super().get_raw_url(url, clean_all=clean_all, headers=MOBILE_HEADERS)
-        if "/login" in url:
-            raise ParseError("该帖子需要登录后查看")
+        parsed_url = urlsplit(url)
+        if "/login" in url or "/website-login/" in url:
+            raise LoginRequiredError("查看该帖子")
         elif "/404/sec" in url:
-            raise ParseError("被小红书风控拦截")
+            raise ParseError("被风控拦截")
         elif "/404" in url:
             raise ContentUnavailableError("帖子不存在")
+        valid_path = re.search(r"/(explore|discovery/item)/[A-Za-z0-9]+(?:/|$)", parsed_url.path)
+        if not valid_path:
+            raise ParseError("未获取到有效的帖子链接")
         return url
 
     async def _do_parse(self, raw_url: str) -> Union["VideoParseResult", "ImageParseResult", "MultimediaParseResult"]:
@@ -61,7 +68,7 @@ class XHSParser(BaseParser):
         match result.type:
             case XHSPostType.VIDEO:
                 if not result.media:
-                    raise ParseError("未获取到视频")
+                    raise ContentUnavailableError("未获取到视频")
                 v: XHSMedia = result.media[0]
                 return VideoParseResult(
                     video=VideoRef(
@@ -89,7 +96,7 @@ class XHSParser(BaseParser):
                     content=desc,
                 )
             case _:
-                raise ParseError("不支持的类型")
+                raise UnsupportedError("该类型")
 
     @staticmethod
     def hashtag_handler(desc: str | None) -> str:
